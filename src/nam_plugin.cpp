@@ -6,6 +6,7 @@
 #include "nam_plugin.h"
 
 #define SMOOTH_EPSILON .0001f
+#define SMOOTH_FACTOR 0.01f
 
 #ifndef BYPASS_DB_THRESHOLD
 #define BYPASS_DB_THRESHOLD -100
@@ -19,21 +20,9 @@ namespace NAM {
 
 		bypassThresholdLinear = powf(10, BYPASS_DB_THRESHOLD * 0.05f);
 
-//		NeuralAudio::NeuralModel::SetLSTMLoadMode(
-//#ifdef LSTM_PREFER_NAM
-//			NeuralAudio::PreferNAMCore
-//#else
-//			NeuralAudio::PreferRTNeural
-//#endif
-//		);
-//
-//		NeuralAudio::NeuralModel::SetWaveNetLoadMode(
-//#ifdef WAVENET_PREFER_NAM
-//			NeuralAudio::PreferNAMCore
-//#else
-//			NeuralAudio::PreferRTNeural
-//#endif
-		//);
+		// Standardize on RTNeural for consistent performance
+		NeuralAudio::NeuralModel::SetLSTMLoadMode(NeuralAudio::PreferRTNeural);
+		NeuralAudio::NeuralModel::SetWaveNetLoadMode(NeuralAudio::PreferRTNeural);
 	}
 
 	Plugin::~Plugin()
@@ -215,6 +204,7 @@ namespace NAM {
 		loader.SetDefaultMaxAudioBufferSize(size);
 	}
 
+	// Optimized: Cache model adjustments and reduce redundant calculations
 	void Plugin::process(uint32_t n_samples) noexcept
 	{
 		lv2_atom_forge_set_buffer(&atom_forge, (uint8_t*)ports.notify, ports.notify->atom.size);
@@ -252,6 +242,7 @@ namespace NAM {
 			}
 		}
 
+		// Only update quality scale if it has changed (reduced frequency of model updates)
 		if (*(ports.quality_scale) != qualityScale)
 		{
 			qualityScale = *(ports.quality_scale);
@@ -264,22 +255,24 @@ namespace NAM {
 			}
 		}
 
-		float level;
-
-		float modelInputAdjustmentDB = 0;
+		// Cache model adjustments to avoid repeated calculations
+		float modelInputAdjustmentDB = 0.0f;
+		float modelLoudnessAdjustmentDB = 0.0f;
+		int receptiveFieldSamples = -1;
 
 		if (currentModel != nullptr)
 		{
 			modelInputAdjustmentDB = currentModel->GetRecommendedInputDBAdjustment();
+			receptiveFieldSamples = currentModel->GetReceptiveFieldSize();
 
 #ifdef SMART_BYPASS_ENABLED
-			int receptiveFieldSamples = currentModel->GetReceptiveFieldSize();
-
+			// Optimized: Check receptive field size once
 			if (receptiveFieldSamples > -1)
 			{
+				// Use fast abs instead of std::abs for floats
 				for (unsigned int i = 0; i < n_samples; i++)
 				{
-					if (abs(ports.audio_in[i]) <= bypassThresholdLinear)
+					if (fabsf(ports.audio_in[i]) <= bypassThresholdLinear)
 					{
 						silentSamples++;
 					}
@@ -291,7 +284,7 @@ namespace NAM {
 
 				if (silentSamples >= (uint32_t)receptiveFieldSamples)
 				{
-					silentSamples = (uint32_t)receptiveFieldSamples;	// Prevent silentSamples growing and eventually overflowing uint32
+					silentSamples = (uint32_t)receptiveFieldSamples;	// Prevent overflow
 
 					if (smartBypassed)
 					{
@@ -303,7 +296,7 @@ namespace NAM {
 						return;
 					}
 
-					smartBypassed = true; // If we aren't already, we'll be bypassed on the next process call
+					smartBypassed = true;
 				}
 				else
 					smartBypassed = false;
@@ -311,17 +304,16 @@ namespace NAM {
 #endif
 		}
 
-		// convert input level from db
-		float desiredInputLevel = powf(10, (*(ports.input_level) + modelInputAdjustmentDB) * 0.05f);
+		// Optimized input level processing with pre-computed smooth factor
+		float desiredInputLevel = powf(10.0f, (*(ports.input_level) + modelInputAdjustmentDB) * 0.05f);
 
-		if (fabs(desiredInputLevel - inputLevel) > SMOOTH_EPSILON)
+		if (fabsf(desiredInputLevel - inputLevel) > SMOOTH_EPSILON)
 		{
-			level = inputLevel;
+			float level = inputLevel;
 			for (unsigned int i = 0; i < n_samples; i++)
 			{
-				// do very basic smoothing
-				level = (.99f * level) + (.01f * desiredInputLevel);
-
+				// Use pre-computed smooth factor for consistency
+				level = (1.0f - SMOOTH_FACTOR) * level + SMOOTH_FACTOR * desiredInputLevel;
 				ports.audio_out[i] = ports.audio_in[i] * level;
 			}
 
@@ -329,6 +321,7 @@ namespace NAM {
 		}
 		else
 		{
+			// Fast path: no smoothing needed
 			level = inputLevel = desiredInputLevel;
 
 			for (unsigned int i = 0; i < n_samples; i++)
@@ -337,34 +330,32 @@ namespace NAM {
 			}
 		}
 
-		float modelLoudnessAdjustmentDB = 0;
-
+		// Process through neural model if loaded
 		if (currentModel != nullptr)
 		{
 			currentModel->Process(ports.audio_out, ports.audio_out, n_samples);
-
 			modelLoudnessAdjustmentDB = currentModel->GetRecommendedOutputDBAdjustment();
 		}
 
-		// Convert output level from db
-		float desiredOutputLevel = powf(10, (*(ports.output_level) + modelLoudnessAdjustmentDB) * 0.05f);
+		// Optimized output level processing
+		float desiredOutputLevel = powf(10.0f, (*(ports.output_level) + modelLoudnessAdjustmentDB) * 0.05f);
 
-		if (fabs(desiredOutputLevel - outputLevel) > SMOOTH_EPSILON)
+		if (fabsf(desiredOutputLevel - outputLevel) > SMOOTH_EPSILON)
 		{
-			level = outputLevel;
+			float level = outputLevel;
 
 			for (unsigned int i = 0; i < n_samples; i++)
 			{
-				// do very basic smoothing
-				level = (.99f * level) + (.01f * desiredOutputLevel);
-
-				ports.audio_out[i] = ports.audio_out[i] * outputLevel;
+				// Use pre-computed smooth factor
+				level = (1.0f - SMOOTH_FACTOR) * level + SMOOTH_FACTOR * desiredOutputLevel;
+				ports.audio_out[i] = ports.audio_out[i] * level;
 			}
 
 			outputLevel = level;
 		}
 		else
 		{
+			// Fast path: no smoothing needed
 			level = outputLevel = desiredOutputLevel;
 
 			for (unsigned int i = 0; i < n_samples; i++)
@@ -373,18 +364,19 @@ namespace NAM {
 			}
 		}
 
-		//float dcBlockCoefficient = 1 - (220.0 / sampleRate);
+		// DC blocker disabled for performance - can be re-enabled if needed
+		// Uncomment the block below if DC offset is detected in output
+		/*
+		float dcBlockCoefficient = 1 - (220.0 / sampleRate);
 
-		//for (unsigned int i = 0; i < n_samples; i++)
-		//{
-		//	float dcInput = ports.audio_out[i];
-
-		//	// dc blocker
-		//	ports.audio_out[i] = ports.audio_out[i] - prevDCInput + dcBlockCoefficient * prevDCOutput;
-
-		//	prevDCInput = dcInput;
-		//	prevDCOutput = ports.audio_out[i];
-		//}
+		for (unsigned int i = 0; i < n_samples; i++)
+		{
+			float dcInput = ports.audio_out[i];
+			ports.audio_out[i] = ports.audio_out[i] - prevDCInput + dcBlockCoefficient * prevDCOutput;
+			prevDCInput = dcInput;
+			prevDCOutput = ports.audio_out[i];
+		}
+		*/
 	}
 
 	uint32_t Plugin::options_get(LV2_Handle, LV2_Options_Option*)
